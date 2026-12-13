@@ -2,6 +2,7 @@ from enum import Enum
 import logging
 from flask import Flask, Response, jsonify, request, send_file
 import os
+import pickle
 import uuid
 import base64
 
@@ -12,6 +13,7 @@ from src.LicenseData import AppStoreLicenseData, PlayStoreLicenseData, SteamLice
 from src.LicenseValidator import LicenseValidator
 
 from .converter import BlacklistedModelArchError, convert_pth_to_onnx
+from .ModelFormat import detect_model_format
 
 class ApiErrorReason(Enum):
     UNSUPPORTED_ARCH = "UNSUPPORTED_ARCH"
@@ -74,14 +76,27 @@ def create_app():
         os.makedirs(tmp_output_dir, exist_ok=True)
         
         request_id = str(uuid.uuid4())
-        input_file_ext = os.path.splitext(input_file.filename)[1]
-        if input_file_ext == "":
-            input_file_ext = ".pth"
-        tmp_input_path = os.path.join(tmp_input_dir, request_id + input_file_ext)
+        upload_path = os.path.join(tmp_input_dir, request_id + ".upload")
         tmp_output_path = os.path.join(tmp_output_dir, request_id + ".onnx")
+        tmp_input_path = None
 
         try:
-            input_file.save(tmp_input_path)
+            input_file.save(upload_path)
+
+            # spandrel selects its loader from the file extension, and uploads do not
+            # always carry one, so detect the real format and use the right suffix.
+            model_format = detect_model_format(upload_path)
+            if model_format is None:
+                with open(upload_path, "rb") as handle:
+                    head = handle.read(8)
+                app.logger.warning(
+                    "Unsupported input model format (size=%d, head=%s)",
+                    os.path.getsize(upload_path), head.hex())
+                return api_error(ApiErrorReason.UNSUPPORTED_FORMAT)
+
+            tmp_input_path = upload_path + model_format.extension
+            os.replace(upload_path, tmp_input_path)
+
             convert_pth_to_onnx(tmp_input_path, tmp_output_path)
             
             # Return the file as a response
@@ -89,14 +104,15 @@ def create_app():
                 os.path.abspath(tmp_output_path),
                 as_attachment=True,
                 download_name=os.path.splitext(input_file.filename)[0] + ".onnx")
-        except (BlacklistedModelArchError, UnsupportedModelError) as e:
+        except (BlacklistedModelArchError, UnsupportedModelError):
             return api_error(ApiErrorReason.UNSUPPORTED_ARCH)
-        except ValueError as e:
+        except (ValueError, pickle.UnpicklingError, EOFError, RuntimeError) as error:
+            # Container parsing failures (unsupported or corrupt input) are client errors.
+            app.logger.warning("Failed to read input model: %s", error)
             return api_error(ApiErrorReason.UNSUPPORTED_FORMAT)
         finally:
-            if os.path.isfile(tmp_input_path):
-                os.remove(tmp_input_path)
-            if os.path.isfile(tmp_output_path):
-                os.remove(tmp_output_path)
+            for path in (upload_path, tmp_input_path, tmp_output_path):
+                if path and os.path.isfile(path):
+                    os.remove(path)
     
     return app
